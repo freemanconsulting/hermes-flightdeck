@@ -87,7 +87,7 @@ const factory = new Function(
   'Skeleton', 'StatusDot', 'cn', 'host', 'profileColor', 'useQuery', 'useValue',
   'PALETTE_AREA', 'ROUTES_AREA', 'SIDEBAR_NAV_AREA', 'STATUSBAR_AREAS',
   'useEffect', 'useMemo', 'useRef', 'useState', 'jsx', 'jsxs',
-  `${body}\nreturn { plugin, FlightdeckPage, ModelView, AgentView, SwimLane, ServerCard, CloudCard, CliWorkerCard, CliWorkersLane, PlanUsage, drawSwimLane, swimLanes, Section, unreachableReason, useProviderUsage, providerUsageToQuota, mergeProviderUsage, planFingerprint, requestTooltip, modelDisplayName, stackBars, isLiveRequest, requestEnd }`
+  `${body}\nreturn { plugin, FlightdeckPage, ModelView, AgentView, SwimLane, ServerCard, CloudCard, CliWorkerCard, CliWorkersLane, PlanUsage, buildPlanUsageCards, drawSwimLane, swimLanes, Section, unreachableReason, useProviderUsage, providerUsageToQuota, mergeProviderUsage, planFingerprint, requestTooltip, modelDisplayName, stackBars, isLiveRequest, requestEnd }`
 )
 const mod = factory(
   atom, Badge, Button, Component, EmptyState, Component, Component, Component,
@@ -1156,9 +1156,11 @@ check('plan usage label cells are nowrap with the full label as tooltip',
   planLabelSpans.map(item => `${item.props.title}@${item.props.style && item.props.style.minWidth}`).join(', '))
 
 // 14c. Two cloud cards on one Claude subscription: the API lane and the
-//      subscription-direct lane report the same plan a minute apart. The card
-//      with more windows keeps the bars; the other shows one shared-plan line.
-//      Different numbers keep both cards' bars. planFingerprint is the gate.
+//      subscription-direct lane report the same plan a minute apart. ModelView
+//      promotes the deduplicated plan into the unified Plan usage section
+//      (keeping the entry with more windows, including Fable week) and hides
+//      duplicated bars on the CloudCards; different numbers produce two cards
+//      in Plan usage. Direct CloudCard calls still render sharedWith / PlanUsage.
 const sharedPlanT = 1762552800
 const baseCloudModel = JSON.parse(JSON.stringify(fixture.models.find(model => model.lane === 'cloud')))
 const anthropicPlanModel = {
@@ -1179,35 +1181,47 @@ const sharedPlanSnap = JSON.parse(JSON.stringify(fixture))
 sharedPlanSnap.models = [anthropicPlanModel, directsdkPlanModel]
 const sharedPlanView = mod.ModelView({ snapshot: sharedPlanSnap, labels,
   now: fixture.generated_at * 1000, windowSeconds: 300 })
+const sharedPlanGrid = elements(sharedPlanView).find(el => el.props['data-plan-usage-section'] != null)
+const sharedPlanUsageCards = elements(sharedPlanView).filter(el => el.props['data-plan-usage-card'] != null)
 const sharedPlanCards = elements(sharedPlanView).filter(el => el.type === 'article')
 // UI v2: the base URL rides in the header tooltip; find cards by their key.
 const anthropicCard = sharedPlanCards.find(el => el.props['data-cloud-card'] === 'anthropic|claude-opus-5-5')
 const directsdkCard = sharedPlanCards.find(el => el.props['data-cloud-card'] === 'claude-subscription-directsdk-experimental|claude-opus-5-5')
-check('same plan: the card with more windows keeps the bars and the Fable cap',
-  directsdkCard && textOf(directsdkCard).includes('Fable week')
-    && textOf(directsdkCard).includes('6% used'),
-  directsdkCard ? textOf(directsdkCard).slice(0, 240) : 'directsdk card missing')
-check('same plan: the other card renders one shared-plan line, not the bars',
-  anthropicCard && textOf(anthropicCard).includes('shared plan with claude-opus-5-5 (DirectSDK)')
-    && !textOf(anthropicCard).includes('6% used') && !textOf(anthropicCard).includes('Fable week'),
-  anthropicCard ? textOf(anthropicCard).slice(0, 240) : 'anthropic card missing')
-check('shared-plan line carries the counts-once tooltip',
-  anthropicCard && elements(anthropicCard).some(el =>
-    el.props.title === 'Same subscription as the other card; usage counts once.'),
-  anthropicCard ? 'tooltip missing' : 'anthropic card missing')
+check('same plan: unified Plan usage collapses to one card with the Fable cap',
+  sharedPlanGrid && sharedPlanUsageCards.length === 1
+    && textOf(sharedPlanUsageCards[0]).includes('Fable week')
+    && textOf(sharedPlanUsageCards[0]).includes('6% used'),
+  sharedPlanUsageCards.length ? textOf(sharedPlanUsageCards[0]).slice(0, 240) : 'plan usage card missing')
+check('same plan: CloudCards inside ModelView do not duplicate the bars already in Plan usage',
+  anthropicCard && directsdkCard
+    && !textOf(anthropicCard).includes('6% used') && !textOf(anthropicCard).includes('Fable week')
+    && !textOf(directsdkCard).includes('6% used') && !textOf(directsdkCard).includes('Fable week'),
+  `${anthropicCard ? textOf(anthropicCard).slice(0, 100) : 'anthropic missing'} | ${directsdkCard ? textOf(directsdkCard).slice(0, 100) : 'directsdk missing'}`)
+const directSharedCard = mod.CloudCard({
+  model: anthropicPlanModel, labels, now: fixture.generated_at * 1000,
+  windowSeconds: 300, snapshot: sharedPlanSnap, sharedWith: directsdkPlanModel
+})
+check('direct CloudCard sharedWith line carries the counts-once tooltip',
+  textOf(directSharedCard).includes('shared plan with claude-opus-5-5 (DirectSDK)')
+    && elements(directSharedCard).some(el =>
+      el.props.title === 'Same subscription as the other card; usage counts once.'),
+  textOf(directSharedCard).slice(0, 160))
 const differentPlanSnap = JSON.parse(JSON.stringify(sharedPlanSnap))
 differentPlanSnap.models[0].quota.windows[0].used_percent = 7
 const differentPlanView = mod.ModelView({ snapshot: differentPlanSnap, labels,
   now: fixture.generated_at * 1000, windowSeconds: 300 })
+const differentPlanUsageCards = elements(differentPlanView).filter(el => el.props['data-plan-usage-card'] != null)
+const differentPlanText = differentPlanUsageCards.map(textOf).join(' | ')
 const differentPlanCards = elements(differentPlanView).filter(el => el.type === 'article')
 const differentAnthropic = differentPlanCards.find(el => el.props['data-cloud-card'] === 'anthropic|claude-opus-5-5')
 const differentDirectsdk = differentPlanCards.find(el => el.props['data-cloud-card'] === 'claude-subscription-directsdk-experimental|claude-opus-5-5')
-check('different plan numbers: both cards keep their own bars',
-  differentAnthropic && differentDirectsdk
-    && textOf(differentAnthropic).includes('7% used') && textOf(differentDirectsdk).includes('6% used')
-    && !textOf(differentAnthropic).includes('shared plan with')
-    && !textOf(differentDirectsdk).includes('shared plan with'),
-  `${differentAnthropic ? textOf(differentAnthropic).slice(0, 80) : 'anthropic missing'} | ${differentDirectsdk ? textOf(differentDirectsdk).slice(0, 80) : 'directsdk missing'}`)
+check('different plan numbers: Plan usage shows both cards without duplicating on CloudCards',
+  differentPlanUsageCards.length === 2
+    && differentPlanText.includes('7% used') && differentPlanText.includes('6% used')
+    && differentAnthropic && differentDirectsdk
+    && !textOf(differentAnthropic).includes('7% used')
+    && !textOf(differentDirectsdk).includes('6% used'),
+  differentPlanText.slice(0, 200))
 const sharedFingerprint = mod.planFingerprint(anthropicPlanModel.quota)
 check('plan fingerprint ignores the model cap and rounds the reset to 5 minutes',
   sharedFingerprint != null && sharedFingerprint === mod.planFingerprint(directsdkPlanModel.quota),
@@ -1888,7 +1902,7 @@ function partA() {
       && !cliLegendText.includes('default · agy · hermes-flightdeck'),
     cliLegendText.slice(-120))
 
-  // agy PlanUsage inside External CLI workers section
+  // Unified Plan usage section: combines usageMap providers + snapshot.cli_quota side-by-side
   const agyQuotaSnap = JSON.parse(JSON.stringify(cliFixture))
   agyQuotaSnap.cli_quota = {
     agy: {
@@ -1902,15 +1916,100 @@ function partA() {
       ]
     }
   }
-  const agyQuotaView = mod.ModelView({ snapshot: agyQuotaSnap, labels, now: NOW_MS, windowSeconds: 300, onHide: null })
-  const agyQuotaCard = elements(agyQuotaView).find(el => el.props['data-cli-quota-card'] === 'agy')
-  const agyPlanEl = agyQuotaCard ? elements(agyQuotaCard).find(el => el.props['data-plan-usage'] != null) : null
-  const agyQuotaText = agyQuotaCard ? textOf(agyQuotaCard) : ''
-  check('ModelView renders PlanUsage inside External CLI workers when snapshot.cli_quota.agy is present',
-    agyQuotaCard && agyPlanEl && agyQuotaText.includes('Gemini · 5h')
-      && agyQuotaText.includes('11% used') && agyQuotaText.includes('Antigravity'),
-    agyQuotaText.slice(0, 120))
+  const UNIFIED_USAGE_NOW = Math.max(Date.now(), NOW_MS) + 20 * 60 * 1000
+  const unifiedUsageMap = mod.mergeProviderUsage({
+    providers: [
+      {
+        slug: 'openai-codex',
+        name: 'OpenAI Codex',
+        usage: {
+          windows: [
+            { label: '5-hour', used_percent: 22, resets_at: '2026-12-01T22:00:00Z' },
+            { label: 'Weekly', used_percent: 8, resets_at: '2026-12-08T00:00:00Z' }
+          ]
+        }
+      },
+      {
+        slug: 'anthropic',
+        name: 'Anthropic',
+        usage: {
+          windows: [
+            { label: 'Current session', used_percent: 14, resets_at: '2026-12-01T21:00:00Z' },
+            { label: 'Current week', used_percent: 31, resets_at: '2026-12-08T00:00:00Z' }
+          ]
+        }
+      },
+      {
+        slug: 'claude-directsdk',
+        usage: {
+          windows: [
+            { label: 'Current session', used_percent: 14, resets_at: '2026-12-01T21:01:00Z' },
+            { label: 'Current week', used_percent: 31, resets_at: '2026-12-08T00:00:00Z' },
+            { label: 'Fable week', used_percent: 4, resets_at: '2026-12-08T00:00:00Z', scope: 'model' }
+          ]
+        }
+      }
+    ]
+  }, UNIFIED_USAGE_NOW)
 
+  const builtCards = mod.buildPlanUsageCards(unifiedUsageMap, agyQuotaSnap.cli_quota, [])
+  check('buildPlanUsageCards dedupes matching usageMap fingerprints and sorts deterministically',
+    builtCards.length === 3
+      && builtCards.map(c => c.label).join(',') === 'Claude,OpenAI Codex,Antigravity'
+      && builtCards[0].quota.windows.some(w => w.label === 'Fable week')
+      && !builtCards.some(c => c.label.toLowerCase().includes('directsdk')),
+    builtCards.map(c => `${c.key}:${c.label}(${c.quota.windows.length})`).join(', '))
+
+  // Zero cloud traffic: Plan usage still renders Anthropic/Claude, OpenAI Codex, and Antigravity side-by-side
+  const noCloudUnifiedSnap = {
+    ...agyQuotaSnap,
+    models: []
+  }
+  const unifiedView = mod.ModelView({
+    snapshot: noCloudUnifiedSnap, labels, now: NOW_MS, windowSeconds: 300, onHide: null,
+    usageMap: unifiedUsageMap
+  })
+  const planSectionGrid = elements(unifiedView).find(el => el.props['data-plan-usage-section'] != null)
+  const planCards = elements(unifiedView).filter(el => el.props['data-plan-usage-card'] != null)
+  const planSectionText = planSectionGrid ? textOf(planSectionGrid) : ''
+  check('ModelView renders unified Plan usage with usageMap providers + cli_quota.agy even with zero cloud traffic',
+    planSectionGrid && planCards.length === 3
+      && planSectionText.includes('OpenAI Codex') && planSectionText.includes('22% used')
+      && planSectionText.includes('Antigravity') && planSectionText.includes('Gemini · 5h')
+      && planSectionText.includes('11% used')
+      && planSectionText.includes('31% used') && planSectionText.includes('Fable week')
+      && !elements(unifiedView).some(el => el.props['data-cli-quota-card'] != null),
+    planSectionText.slice(0, 180))
+
+  // CloudCard inside ModelView does not duplicate plan-usage bars already in Plan usage,
+  // while a direct CloudCard call still renders PlanUsage as before.
+  const cloudWithUsageSnap = JSON.parse(JSON.stringify(fixture))
+  const anthropicLiveModel = {
+    ...cloudWithUsageSnap.models.find(m => m.lane === 'cloud'),
+    key: 'anthropic|claude-opus-5-5',
+    provider: 'anthropic',
+    provider_aliases: ['claude-directsdk'],
+    model: 'claude-opus-5-5',
+    quota: null
+  }
+  cloudWithUsageSnap.models = [anthropicLiveModel]
+  const cloudDedupView = mod.ModelView({
+    snapshot: cloudWithUsageSnap, labels, now: NOW_MS, windowSeconds: 300, onHide: null,
+    usageMap: unifiedUsageMap
+  })
+  const cloudDedupCard = elements(cloudDedupView).find(el => el.props['data-cloud-card'] === 'anthropic|claude-opus-5-5')
+  const directCloudWithUsage = mod.CloudCard({
+    model: anthropicLiveModel, labels, now: NOW_MS, windowSeconds: 300,
+    snapshot: cloudWithUsageSnap, usageMap: unifiedUsageMap
+  })
+  check('CloudCard inside ModelView hides duplicated PlanUsage while direct CloudCard still renders it',
+    cloudDedupCard
+      && !elements(cloudDedupCard).some(el => el.props['data-plan-usage'] != null)
+      && elements(directCloudWithUsage).some(el => el.props['data-plan-usage'] != null)
+      && textOf(directCloudWithUsage).includes('31% used'),
+    `inModelView=${cloudDedupCard ? elements(cloudDedupCard).some(el => el.props['data-plan-usage'] != null) : 'missing'}, direct=${elements(directCloudWithUsage).some(el => el.props['data-plan-usage'] != null)}`)
+
+  // Empty-state guard: ModelView does not show EmptyState when only cli_quota.agy OR only usageMap is present
   const agyQuotaOnlySnap = {
     generated_at: NOW_S, window: { seconds: 300, since: NOW_S - 300 },
     servers: [], models: [], agents: [], unreachable: [], idle: [], hidden_servers: [],
@@ -1918,11 +2017,28 @@ function partA() {
     cli_quota: agyQuotaSnap.cli_quota
   }
   const agyQuotaOnlyView = mod.ModelView({ snapshot: agyQuotaOnlySnap, labels, now: NOW_MS, windowSeconds: 300, onHide: null })
-  check('ModelView renders External CLI workers without EmptyState when only cli_quota.agy is present',
+  check('ModelView renders Plan usage without EmptyState when only cli_quota.agy is present (and omits External CLI workers)',
     !elements(agyQuotaOnlyView).some(el => el.type === 'empty-state')
-      && textOf(agyQuotaOnlyView).includes('External CLI workers')
-      && elements(agyQuotaOnlyView).some(el => el.props['data-plan-usage'] != null),
-    'renders quota without EmptyState')
+      && textOf(agyQuotaOnlyView).includes('Plan usage')
+      && !textOf(agyQuotaOnlyView).includes('External CLI workers')
+      && elements(agyQuotaOnlyView).some(el => el.props['data-plan-usage-card'] === 'agy'),
+    'renders cli_quota in Plan usage without EmptyState')
+
+  const usageMapOnlySnap = {
+    generated_at: NOW_S, window: { seconds: 300, since: NOW_S - 300 },
+    servers: [], models: [], agents: [], unreachable: [], idle: [], hidden_servers: [],
+    cli_workers: [],
+    cli_quota: {}
+  }
+  const usageMapOnlyView = mod.ModelView({
+    snapshot: usageMapOnlySnap, labels, now: NOW_MS, windowSeconds: 300, onHide: null,
+    usageMap: unifiedUsageMap
+  })
+  check('ModelView renders Plan usage without EmptyState when only usageMap providers are present',
+    !elements(usageMapOnlyView).some(el => el.type === 'empty-state')
+      && textOf(usageMapOnlyView).includes('Plan usage')
+      && elements(usageMapOnlyView).filter(el => el.props['data-plan-usage-card'] != null).length === 2,
+    'renders usageMap in Plan usage without EmptyState')
 }
 
 const failed = results.filter(item => !item.ok)

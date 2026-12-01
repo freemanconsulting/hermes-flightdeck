@@ -662,7 +662,11 @@ function loadLastGoodUsage() {
       for (const [slug, entry] of Object.entries(parsed || {})) {
         if (!entry || !entry.usage || !Number.isFinite(entry.seenAt)) continue
         if (now - entry.seenAt > LAST_GOOD_USAGE_MAX_AGE_MS) continue
-        map.set(String(slug).toLowerCase(), { usage: entry.usage, seenAt: entry.seenAt })
+        map.set(String(slug).toLowerCase(), {
+          usage: entry.usage,
+          seenAt: entry.seenAt,
+          name: entry.name ? String(entry.name).trim() : null
+        })
       }
     }
   } catch {}
@@ -674,7 +678,9 @@ function saveLastGoodUsage(map) {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return
     const payload = {}
-    for (const [slug, entry] of map) payload[slug] = { usage: entry.usage, seenAt: entry.seenAt }
+    for (const [slug, entry] of map) {
+      payload[slug] = { usage: entry.usage, seenAt: entry.seenAt, ...(entry.name ? { name: entry.name } : {}) }
+    }
     window.localStorage.setItem(LAST_GOOD_USAGE_KEY, JSON.stringify(payload))
   } catch {}
 }
@@ -688,17 +694,24 @@ function mergeProviderUsage(result, nowMs = Date.now(), failed = false) {
   const good = loadLastGoodUsage()
   const map = new Map()
   const status = new Map()
+  const names = new Map()
   const providers = result && Array.isArray(result.providers) ? result.providers : []
   let changed = false
   for (const provider of providers) {
     if (!provider || !provider.slug) continue
     const slug = String(provider.slug).toLowerCase()
+    const cleanName = provider.name && String(provider.name).trim() ? String(provider.name).trim() : null
+    if (cleanName) names.set(slug, cleanName)
     if (usageHasNumericWindows(provider.usage)) {
       const previous = good.get(slug)
       // Same cached response object: keep the original reading time, so the
       // label ages from the fetch, not from every render.
-      if (!previous || previous.usage !== provider.usage) {
-        good.set(slug, { usage: provider.usage, seenAt: nowMs })
+      if (!previous || previous.usage !== provider.usage || (cleanName && previous.name !== cleanName)) {
+        good.set(slug, {
+          usage: provider.usage,
+          seenAt: previous && previous.usage === provider.usage ? previous.seenAt : nowMs,
+          name: cleanName || (previous && previous.name) || null
+        })
         changed = true
       }
       map.set(slug, provider.usage)
@@ -708,6 +721,7 @@ function mergeProviderUsage(result, nowMs = Date.now(), failed = false) {
     const entry = good.get(slug)
     if (entry && nowMs - entry.seenAt <= LAST_GOOD_USAGE_MAX_AGE_MS) {
       map.set(slug, { ...entry.usage, stale_since: entry.seenAt })
+      if (!names.has(slug) && entry.name) names.set(slug, entry.name)
     }
     // The row answered, but with no numeric window: Hermes has the provider
     // and has not read its limits yet. A row with no usage key at all is the
@@ -725,6 +739,7 @@ function mergeProviderUsage(result, nowMs = Date.now(), failed = false) {
     if (map.has(slug)) continue
     if (nowMs - entry.seenAt <= LAST_GOOD_USAGE_MAX_AGE_MS) {
       map.set(slug, { ...entry.usage, stale_since: entry.seenAt })
+      if (!names.has(slug) && entry.name) names.set(slug, entry.name)
     }
   }
   // Providers from the last good map that this response dropped: absent, and
@@ -739,6 +754,7 @@ function mergeProviderUsage(result, nowMs = Date.now(), failed = false) {
     }
   }
   map.status = status
+  map.names = names
   map.lastCheckedAt = nowMs
   map.error = !!failed
   if (changed) saveLastGoodUsage(good)
@@ -839,6 +855,153 @@ function quotaWindowCount(quota) {
 // A short provider label for the shared-plan line (cloudProviderLabel).
 function providerPlanLabel(provider) {
   return cloudProviderLabel(provider)
+}
+
+const PLAN_PROVIDER_LABELS = {
+  anthropic: 'Anthropic',
+  claude: 'Claude',
+  'openai-codex': 'OpenAI Codex',
+  codex: 'OpenAI Codex',
+  openai: 'OpenAI',
+  agy: 'Antigravity',
+  antigravity: 'Antigravity',
+  google: 'Google',
+  gemini: 'Gemini',
+  nous: 'Nous',
+  openrouter: 'OpenRouter',
+  xai: 'xAI'
+}
+
+function planUsageDisplayName(slug, namesMap) {
+  const key = String(slug || '').trim().toLowerCase()
+  if (!key) return 'Subscription'
+  if (namesMap && typeof namesMap.get === 'function') {
+    const named = namesMap.get(key)
+    if (named && String(named).trim()) return String(named).trim()
+  }
+  if (PLAN_PROVIDER_LABELS[key]) return PLAN_PROVIDER_LABELS[key]
+  if (key.includes('directsdk') || key.includes('claude')) return 'Claude'
+  if (key.includes('codex')) return 'OpenAI Codex'
+  if (key.includes('antigravity')) return 'Antigravity'
+  const fallback = providerPlanLabel(slug)
+  if (fallback && fallback !== 'API' && fallback !== 'provider') return fallback
+  return String(slug).trim()
+}
+
+function isCleanerPlanLabel(a, b) {
+  const sa = String(a || '').trim()
+  const sb = String(b || '').trim()
+  if (!sa) return false
+  if (!sb) return true
+  const noisy = s => /directsdk|experimental|oauth/i.test(s)
+  if (noisy(sa) !== noisy(sb)) return !noisy(sa)
+  return sa.length < sb.length
+}
+
+function planUsageSortRank(entry) {
+  const hay = `${entry.key || ''} ${entry.label || ''}`.toLowerCase()
+  if (hay.includes('anthropic') || hay.includes('claude')) return 0
+  if (hay.includes('openai') || hay.includes('codex')) return 1
+  if (hay.includes('antigravity') || hay.includes('agy') || hay.includes('google') || hay.includes('gemini')) return 2
+  return 3
+}
+
+// Collect unified subscription plan-usage cards from live model.options usage,
+// external CLI quota (snapshot.cli_quota), and (in demo mode only, when usageMap
+// is empty) cloudModels' embedded demo quotas. Deduplicates identical plans by
+// planFingerprint (preferring more windows and cleaner labels) and sorts
+// deterministically so every subscription is visible side-by-side at all times.
+function buildPlanUsageCards(usageMap, cliQuota, cloudModels) {
+  const entries = []
+  const byFingerprint = new Map()
+  const byKey = new Map()
+
+  const mergeInto = (idx, candidate) => {
+    const existing = entries[idx]
+    const candCount = quotaWindowCount(candidate.quota)
+    const existCount = quotaWindowCount(existing.quota)
+    const candCleaner = isCleanerPlanLabel(candidate.label, existing.label)
+    const chosenLabel = candCleaner ? candidate.label : existing.label
+    const chosenKey = candCleaner ? candidate.key : existing.key
+    const chosenQuotaBase = (candCount > existCount || (candCount === existCount && candCleaner))
+      ? candidate.quota
+      : existing.quota
+    const chosenTone = candCount > existCount ? candidate.tone : existing.tone
+    entries[idx] = {
+      key: chosenKey,
+      label: chosenLabel,
+      quota: { ...chosenQuotaBase, plan: chosenLabel },
+      tone: chosenTone,
+      fingerprint: existing.fingerprint != null ? existing.fingerprint : candidate.fingerprint
+    }
+    byKey.set(candidate.key, idx)
+    byKey.set(chosenKey, idx)
+    if (candidate.fingerprint != null) byFingerprint.set(candidate.fingerprint, idx)
+  }
+
+  const addEntry = candidate => {
+    if (candidate.fingerprint != null && byFingerprint.has(candidate.fingerprint)) {
+      mergeInto(byFingerprint.get(candidate.fingerprint), candidate)
+      return
+    }
+    if (byKey.has(candidate.key)) {
+      mergeInto(byKey.get(candidate.key), candidate)
+      return
+    }
+    const idx = entries.length
+    entries.push(candidate)
+    byKey.set(candidate.key, idx)
+    if (candidate.fingerprint != null) byFingerprint.set(candidate.fingerprint, idx)
+  }
+
+  const hasUsageMapEntries = !!(usageMap && typeof usageMap[Symbol.iterator] === 'function' && usageMap.size > 0)
+  const namesMap = usageMap && usageMap.names instanceof Map ? usageMap.names : null
+
+  if (hasUsageMapEntries) {
+    for (const [rawSlug, usage] of usageMap) {
+      const baseQuota = providerUsageToQuota(usage)
+      if (!baseQuota) continue
+      const slug = String(rawSlug || '').trim().toLowerCase()
+      if (!slug) continue
+      const label = (baseQuota.plan && String(baseQuota.plan).trim()) || planUsageDisplayName(slug, namesMap)
+      const quota = baseQuota.plan ? baseQuota : { ...baseQuota, plan: label }
+      addEntry({ key: slug, label, quota, tone: TONE_CLOUD, fingerprint: planFingerprint(quota) })
+    }
+  }
+
+  if (cliQuota && typeof cliQuota === 'object') {
+    for (const [rawSlug, rawQuota] of Object.entries(cliQuota)) {
+      if (!rawQuota || typeof rawQuota !== 'object') continue
+      if (!usageHasNumericWindows(rawQuota)) continue
+      const slug = String(rawSlug || '').trim().toLowerCase()
+      if (!slug) continue
+      const label = (rawQuota.plan && String(rawQuota.plan).trim()) || planUsageDisplayName(slug, null)
+      const quota = rawQuota.plan ? rawQuota : { ...rawQuota, plan: label }
+      addEntry({ key: slug, label, quota, tone: TONE_AMBER, fingerprint: planFingerprint(quota) })
+    }
+  }
+
+  if (!hasUsageMapEntries && Array.isArray(cloudModels)) {
+    for (const model of cloudModels) {
+      if (!model || !model.quota || typeof model.quota !== 'object') continue
+      if (!usageHasNumericWindows(model.quota)) continue
+      const slug = String(model.provider || model.key || '').trim().toLowerCase()
+      if (!slug) continue
+      const label = (model.quota.plan && String(model.quota.plan).trim()) || planUsageDisplayName(slug, null)
+      const quota = model.quota.plan ? model.quota : { ...model.quota, plan: label }
+      addEntry({ key: slug, label, quota, tone: TONE_CLOUD, fingerprint: planFingerprint(quota) })
+    }
+  }
+
+  entries.sort((a, b) => {
+    const rankDiff = planUsageSortRank(a) - planUsageSortRank(b)
+    if (rankDiff !== 0) return rankDiff
+    const labelDiff = String(a.label || '').localeCompare(String(b.label || ''), undefined, { sensitivity: 'base' })
+    if (labelDiff !== 0) return labelDiff
+    return String(a.key || '').localeCompare(String(b.key || ''))
+  })
+
+  return entries
 }
 
 // The lane's provider may be an alias of the provider row model.options names.
@@ -1905,6 +2068,26 @@ function PlanUsage({ quota, state, tone }) {
   })
 }
 
+function PlanUsageGrid({ cards }) {
+  const list = Array.isArray(cards) ? cards : []
+  if (!list.length) return null
+  return jsx('div', {
+    'data-plan-usage-section': list.length,
+    style: {
+      display: 'grid',
+      gap: '8px',
+      minWidth: 0,
+      gridTemplateColumns: 'repeat(auto-fill, minmax(min(360px, 100%), 1fr))'
+    },
+    children: list.map(entry => jsx('div', {
+      'data-plan-usage-card': entry.key,
+      className: 'rounded-lg border border-(--ui-stroke-secondary) bg-(--ui-bg-quinary)',
+      style: { padding: '10px 12px', minWidth: 0 },
+      children: jsx(PlanUsage, { quota: entry.quota, state: 'ok', tone: entry.tone })
+    }, entry.key))
+  })
+}
+
 // A cloud lane's provider as a short label: the subscription-direct lane is
 // DirectSDK, a vendor's metered API is API, the ChatGPT-plan lane is Codex.
 // Anything else keeps its slug; the full provider/model rides in the tooltip.
@@ -1918,7 +2101,7 @@ function cloudProviderLabel(provider) {
   return slug
 }
 
-function CloudCard({ model, labels, now, windowSeconds, snapshot, usageMap, planUsage, sharedWith }) {
+function CloudCard({ model, labels, now, windowSeconds, snapshot, usageMap, planUsage, sharedWith, hidePlanUsage = false }) {
   const quotaQ = useQuota(model.provider)
   // The snapshot's own quota block wins; the live session.stats gauge is only
   // a fallback for a lane the snapshot has no quota for.
@@ -2068,13 +2251,15 @@ function CloudCard({ model, labels, now, windowSeconds, snapshot, usageMap, plan
         ]
       }),
       jsx(StatLine, { data: 'cloud-detail', items: detailItems }),
-      sharedWith
-        ? jsx('span', {
-            style: { fontSize: '0.65rem', color: 'var(--ui-text-secondary)' },
-            title: 'Same subscription as the other card; usage counts once.',
-            children: `shared plan with ${modelDisplayName(sharedWith.model || sharedWith.provider)} (${providerPlanLabel(sharedWith.provider)})`
-          })
-        : jsx(PlanUsage, { quota: resolvedPlanUsage, state: planUsageState, tone: TONE_CLOUD }),
+      hidePlanUsage
+        ? null
+        : sharedWith
+          ? jsx('span', {
+              style: { fontSize: '0.65rem', color: 'var(--ui-text-secondary)' },
+              title: 'Same subscription as the other card; usage counts once.',
+              children: `shared plan with ${modelDisplayName(sharedWith.model || sharedWith.provider)} (${providerPlanLabel(sharedWith.provider)})`
+            })
+          : jsx(PlanUsage, { quota: resolvedPlanUsage, state: planUsageState, tone: TONE_CLOUD }),
       quota || plan
         ? jsxs('div', {
             className: 'flex flex-wrap items-baseline gap-x-4 gap-y-0.5 text-[0.65rem] text-(--ui-text-secondary)',
@@ -4451,7 +4636,6 @@ function ModelView({ snapshot, labels, now, windowSeconds, onHide, usageMap }) {
   const models = Array.isArray(snapshot.models) ? snapshot.models : []
   const cliWorkers = Array.isArray(snapshot.cli_workers) ? snapshot.cli_workers : []
   const cliQuota = snapshot && snapshot.cli_quota && typeof snapshot.cli_quota === 'object' ? snapshot.cli_quota : {}
-  const agyQuota = cliQuota.agy || null
   const unreachable = Array.isArray(snapshot.unreachable) ? snapshot.unreachable : []
   // "Hidden means hidden everywhere": the same hidden_servers filter the idle
   // group uses (entries match by name or normalized base_url) drops a dead
@@ -4474,10 +4658,28 @@ function ModelView({ snapshot, labels, now, windowSeconds, onHide, usageMap }) {
   const idle = Array.isArray(snapshot.idle) ? snapshot.idle : []
   const source = snapshot.servers_source || 'none'
   const cloud = models.filter(model => model.lane === 'cloud')
+  const planUsageCards = buildPlanUsageCards(usageMap, cliQuota, cloud)
+  const planUsageFingerprints = new Set(
+    planUsageCards.map(entry => entry.fingerprint).filter(fp => fp != null)
+  )
+  const planUsageKeys = new Set(
+    planUsageCards.map(entry => String(entry.key || '').toLowerCase()).filter(Boolean)
+  )
   // Resolve each cloud card's quota once, then group cards that report the same
   // plan numbers. The card with more windows keeps the full bars (the Fable cap
   // is an extra window, not a second plan); the rest show one shared-plan line.
   const cloudCards = cloud.map(model => ({ model, planUsage: resolveCloudPlanUsage(model, usageMap) }))
+  const isCardPlanShown = card => {
+    const fp = planFingerprint(card.planUsage)
+    if (fp != null && planUsageFingerprints.has(fp)) return true
+    if (card.planUsage != null) {
+      const names = [card.model.provider, ...(Array.isArray(card.model.provider_aliases) ? card.model.provider_aliases : [])]
+      for (const name of names) {
+        if (name && planUsageKeys.has(String(name).toLowerCase())) return true
+      }
+    }
+    return false
+  }
   const planGroups = new Map()
   for (const card of cloudCards) {
     const fingerprint = planFingerprint(card.planUsage)
@@ -4515,7 +4717,7 @@ function ModelView({ snapshot, labels, now, windowSeconds, onHide, usageMap }) {
         ? "No local model servers found in any profile's providers. Declare one under Settings → Plugins → Flightdeck."
         : 'No local model server declared. Add one under Settings → Plugins → Flightdeck.'
 
-  if (!servers.length && !models.length && !cliWorkers.length && !agyQuota) {
+  if (!servers.length && !models.length && !cliWorkers.length && !planUsageCards.length) {
     // Name the reason the backend gave for the empty page, when it still
     // matches the board (agents/servers arrived since the snapshot → generic copy).
     const reason = EMPTY_REASON_TEXT[snapshot && snapshot.empty_reason]
@@ -4697,6 +4899,13 @@ function ModelView({ snapshot, labels, now, windowSeconds, onHide, usageMap }) {
           ]
         })
       }),
+      planUsageCards.length
+        ? jsx(Section, {
+            label: 'Plan usage',
+            meta: `${planUsageCards.length} subscription${planUsageCards.length === 1 ? '' : 's'} · live quota across configured providers`,
+            children: jsx(PlanUsageGrid, { cards: planUsageCards })
+          })
+        : null,
       cloud.length
         ? jsx(Section, {
             label: 'Cloud lanes',
@@ -4710,12 +4919,13 @@ function ModelView({ snapshot, labels, now, windowSeconds, onHide, usageMap }) {
               children: cloudCards.map(card => jsx(CloudCard, {
                 model: card.model, labels, now, windowSeconds, snapshot,
                 planUsage: card.planUsage, usageMap,
-                sharedWith: sharedPlanByKey.get(card.model.key) || null
+                sharedWith: sharedPlanByKey.get(card.model.key) || null,
+                hidePlanUsage: isCardPlanShown(card)
               }, card.model.key))
             })
           })
         : null,
-      cliWorkers.length || agyQuota
+      cliWorkers.length
         ? jsx(Section, {
             label: 'External CLI workers',
             meta: (() => {
@@ -4727,20 +4937,7 @@ function ModelView({ snapshot, labels, now, windowSeconds, onHide, usageMap }) {
               parts.push('no live tok/s or TTFT (CLI owns the stream)')
               return parts.join(' · ')
             })(),
-            children: jsxs('div', {
-              style: { display: 'flex', flexDirection: 'column', gap: '10px', minWidth: 0 },
-              children: [
-                agyQuota
-                  ? jsx('div', {
-                      'data-cli-quota-card': 'agy',
-                      className: 'rounded-lg border border-(--ui-stroke-secondary) bg-(--ui-bg-quinary)',
-                      style: { padding: '10px 12px', minWidth: 0 },
-                      children: jsx(PlanUsage, { quota: agyQuota, state: 'ok', tone: TONE_AMBER })
-                    })
-                  : null,
-                cliWorkers.length ? jsx(CliWorkersLane, { workers: cliWorkers, now }) : null
-              ]
-            })
+            children: jsx(CliWorkersLane, { workers: cliWorkers, now })
           })
         : null,
       orphan.length
