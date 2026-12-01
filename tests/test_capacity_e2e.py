@@ -42,6 +42,26 @@ def _import_hermes_tools() -> None:
         sys.path.remove(str(hermes))
 
 
+def _delegate_module():
+    """Return Hermes' delegation execution module across old and new layouts."""
+    _import_hermes_tools()
+    try:
+        from agent.subagents import spawn as dt
+    except ImportError:
+        from tools import delegate_tool as dt
+    return dt
+
+
+def _load_delegation_config() -> dict:
+    """Load Hermes' delegation config across old and new layouts."""
+    _import_hermes_tools()
+    try:
+        from agent.subagents.config import _load_config
+    except ImportError:
+        from tools.delegate_tool_config import _load_config
+    return _load_config()
+
+
 def _load_by_path(name: str, filename: str):
     """Load one plugin-root module by path under its plugin-scoped name."""
     spec = importlib.util.spec_from_file_location(name, ROOT / filename)
@@ -127,7 +147,7 @@ def polled(monkeypatch):
 @pytest.fixture
 def recorded(monkeypatch):
     """Record what each child is built with; children 'complete' immediately."""
-    from tools import delegate_tool as dt
+    dt = _delegate_module()
     built = []
 
     def build(**kwargs):
@@ -164,11 +184,11 @@ def test_route_task_spills_to_the_free_lane_when_the_requested_lane_is_full(
     try:
         _reset_ledger()
         from agent.delegation_registry import get_active_provider
-        from tools.delegate_tool_config import _load_config
 
-        provider = get_active_provider(_load_config())
+        provider = get_active_provider(_load_delegation_config())
         assert provider.name == "flightdeck"
-        route = provider.route_task({"index": 0, "goal": "metrics adapters"}, _load_config())
+        route = provider.route_task(
+            {"index": 0, "goal": "metrics adapters"}, _load_delegation_config())
         assert route["provider"] == "gb10-qwen"
         assert route["model"] == "qwen38-flash-next-tf-fp4"
         assert route["base_url"] == GN100_URL
@@ -188,7 +208,7 @@ def test_delegate_task_builds_the_child_on_the_spilled_lane(
     _, manager = _home(tmp_path, monkeypatch)
     try:
         _reset_ledger()
-        from tools.delegate_tool import delegate_task
+        delegate_task = _delegate_module().delegate_task
 
         out = json.loads(delegate_task(tasks=[{"goal": "metrics adapters"}],
                                        parent_agent=_parent()))
@@ -208,9 +228,8 @@ def test_routing_off_returns_the_request_unchanged(tmp_path, monkeypatch, polled
     try:
         _reset_ledger()
         from agent.delegation_registry import get_active_provider
-        from tools.delegate_tool_config import _load_config
 
-        requested = _load_config()
+        requested = _load_delegation_config()
         route = get_active_provider(requested).route_task(
             {"index": 0, "goal": "metrics adapters"}, requested)
         assert route == requested
