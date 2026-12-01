@@ -45,6 +45,7 @@ def conn(tmp_path):
 def snapshot(conn, **kw):
     kw.setdefault("servers", make_example.server_samples())
     kw.setdefault("now", NOW)
+    kw.setdefault("cli_quota", {})
     return api.build_snapshot(kw.pop("window_seconds", 300), conn=conn, **kw)
 
 
@@ -52,6 +53,7 @@ def snapshot_window(conn, window_seconds, **kw):
     """The page's 1m/5m selector: build_snapshot with an explicit window."""
     kw.setdefault("servers", make_example.server_samples())
     kw.setdefault("now", NOW)
+    kw.setdefault("cli_quota", {})
     return api.build_snapshot(window_seconds, conn=conn, **kw)
 
 
@@ -67,10 +69,10 @@ def model(snapshot_payload, key):
 
 
 def test_snapshot_shape_is_pinned(conn):
-    payload = snapshot(conn, cli_workers=[])
+    payload = snapshot(conn, cli_workers=[], cli_quota={})
     assert list(payload) == ["generated_at", "demo", "empty_reason", "window", "totals",
                              "servers_source", "servers", "unreachable", "idle", "hidden_servers",
-                             "models", "agents", "decisions", "routing", "cli_workers"]
+                             "models", "agents", "decisions", "routing", "cli_workers", "cli_quota"]
     assert payload["demo"] is False and payload["empty_reason"] is None
     assert payload["servers_source"] == "declared"
     assert payload["window"] == {"seconds": 300, "since": NOW - 300}
@@ -790,11 +792,14 @@ def test_plugin_api_handlers_answer_from_the_store(conn, monkeypatch):
     # One clock: the handlers' api module windows on the same moment the rows
     # were seeded at, instead of racing the wall clock (the old flake).
     monkeypatch.setattr(module._api(), "_now", lambda: NOW)
+    workers_mod = module._api()._load_sibling("workers")
+    if workers_mod is not None:
+        monkeypatch.setattr(workers_mod, "collect_cli_quota", lambda **kwargs: {})
 
     payload = asyncio.run(module.snapshot("5m"))
     assert list(payload) == ["generated_at", "demo", "empty_reason", "window", "totals",
                              "servers_source", "servers", "unreachable", "idle", "hidden_servers",
-                             "models", "agents", "decisions", "routing", "cli_workers"]
+                             "models", "agents", "decisions", "routing", "cli_workers", "cli_quota"]
     assert payload["demo"] is False and payload["empty_reason"] is None
     assert payload["totals"]["in_flight"] == 6
 

@@ -204,6 +204,7 @@ def _demo_from_json(window_seconds: int, now: float, anchor: float | None = None
         "decisions": shifted.get("decisions", []),
         "routing": shifted.get("routing", dict(_DEMO_ROUTING)),
         "cli_workers": shifted.get("cli_workers", []),
+        "cli_quota": shifted.get("cli_quota", {}),
     }
 
 
@@ -241,6 +242,7 @@ def build_demo_snapshot(window_seconds: int = 300, *, now: float | None = None,
                 # this machine's account).
                 quota_cache={"anthropic": _demo_quota(moment)},
                 cli_workers=[],
+                cli_quota={},
             )
         finally:
             conn.close()

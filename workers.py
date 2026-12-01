@@ -16,7 +16,10 @@ import json
 import os
 import re
 import shlex
+import shutil
+import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -1097,4 +1100,193 @@ def collect_cli_workers(
     return running + finished
 
 
-__all__ = ["collect_cli_workers", "parse_cli_command", "parse_usage_from_output"]
+# ---------------------------------------------------------------------------
+# External CLI plan-usage probes (agy /usage)
+# ---------------------------------------------------------------------------
+
+_AGY_USAGE_LOCK = threading.Lock()
+_AGY_USAGE_CACHE: dict[str, tuple[float, dict[str, Any] | None]] = {}
+
+
+def clear_usage_cache() -> None:
+    """Clear cached external CLI plan-usage probe results (for tests)."""
+    with _AGY_USAGE_LOCK:
+        _AGY_USAGE_CACHE.clear()
+
+
+def _shorten_agy_group_name(name: str) -> str:
+    cleaned = str(name or "").strip()
+    lower = cleaned.lower()
+    if lower == "gemini models":
+        return "Gemini"
+    if lower == "claude and gpt models":
+        return "Claude & GPT"
+    if lower.endswith(" models"):
+        return cleaned[:-7].strip()
+    return cleaned
+
+
+def _agy_bucket_sort_key(item: tuple[int, dict[str, Any]]) -> tuple[int, int]:
+    idx, bucket = item
+    window = str(bucket.get("window") or "").strip().lower()
+    if window == "5h":
+        return (0, idx)
+    if window == "weekly":
+        return (1, idx)
+    return (2, idx)
+
+
+def parse_agy_usage_output(text: str, *, fetched_at: float | None = None) -> dict[str, Any] | None:
+    """Parse ``agy --output-format json -p=/usage`` output into a PlanUsage dict."""
+    if not text:
+        return None
+    objects = _extract_json_objects(text)
+    if not objects:
+        return None
+
+    target_groups: list[Any] | None = None
+    for obj in objects:
+        status = obj.get("status")
+        if isinstance(status, str) and status.strip().upper() not in {"SUCCESS", "OK"}:
+            continue
+        command = obj.get("command")
+        if not isinstance(command, dict) or command.get("name") != "usage":
+            continue
+        data = command.get("data")
+        if not isinstance(data, dict):
+            continue
+        groups = data.get("groups")
+        if isinstance(groups, list):
+            target_groups = groups
+            break
+
+    if not target_groups:
+        return None
+
+    windows: list[dict[str, Any]] = []
+    for group in target_groups:
+        if not isinstance(group, dict):
+            continue
+        group_label = _shorten_agy_group_name(str(group.get("name") or ""))
+        raw_buckets = group.get("buckets")
+        if not isinstance(raw_buckets, list):
+            continue
+        dict_buckets = [b for b in raw_buckets if isinstance(b, dict)]
+        ordered = [b for _, b in sorted(enumerate(dict_buckets), key=_agy_bucket_sort_key)]
+        for bucket in ordered:
+            win_name = str(bucket.get("window") or bucket.get("id") or "").strip()
+            label = f"{group_label} · {win_name}" if group_label and win_name else (group_label or win_name)
+            if not label:
+                continue
+            rem = _float_or_none(bucket.get("remaining_fraction"))
+            used_percent = (
+                round(max(0.0, min(1.0, 1.0 - float(rem))) * 100.0, 1)
+                if rem is not None
+                else None
+            )
+            raw_reset = bucket.get("reset_time")
+            reset_at: str | None = None
+            if isinstance(raw_reset, str) and raw_reset.strip():
+                reset_str = raw_reset.strip()
+                ts = _timestamp_or_none(reset_str)
+                if ts is not None and ts > 0:
+                    reset_at = reset_str
+            windows.append({
+                "label": label,
+                "used_percent": used_percent,
+                "reset_at": reset_at,
+            })
+
+    if not windows:
+        return None
+
+    return {
+        "plan": "Antigravity",
+        "source": "agy /usage",
+        "fetched_at": fetched_at,
+        "windows": windows,
+    }
+
+
+def _resolve_agy_bin(agy_bin: str | None = None) -> str | None:
+    if agy_bin is not None:
+        cleaned = str(agy_bin).strip()
+        return cleaned or None
+    found = shutil.which("agy")
+    if found:
+        return found
+    fallback = Path.home() / ".local" / "bin" / "agy"
+    try:
+        if fallback.is_file() and os.access(fallback, os.X_OK):
+            return str(fallback)
+    except OSError:
+        pass
+    return None
+
+
+def probe_agy_usage(
+    *,
+    ttl_seconds: float = 60.0,
+    timeout: float = 10.0,
+    now: float | None = None,
+    agy_bin: str | None = None,
+) -> dict[str, Any] | None:
+    """Probe ``agy /usage`` with a thread-safe TTL cache; never raises."""
+    resolved = _resolve_agy_bin(agy_bin)
+    if not resolved:
+        return None
+
+    moment = float(time.time() if now is None else now)
+    with _AGY_USAGE_LOCK:
+        cached = _AGY_USAGE_CACHE.get(resolved)
+        if cached is not None:
+            cached_at, cached_val = cached
+            if 0.0 <= (moment - cached_at) < float(ttl_seconds):
+                return cached_val
+
+    parsed: dict[str, Any] | None = None
+    try:
+        env = {**os.environ, "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
+        proc = subprocess.run(
+            [resolved, "--print-timeout", "10s", "--output-format", "json", "-p=/usage"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            env=env,
+        )
+        if proc.returncode == 0:
+            parsed = parse_agy_usage_output(proc.stdout or "", fetched_at=moment)
+    except Exception:
+        parsed = None
+
+    with _AGY_USAGE_LOCK:
+        if parsed is not None:
+            _AGY_USAGE_CACHE[resolved] = (moment, parsed)
+            return parsed
+        existing = _AGY_USAGE_CACHE.get(resolved)
+        if existing is not None and existing[1] is not None:
+            _AGY_USAGE_CACHE[resolved] = (moment, existing[1])
+            return existing[1]
+        _AGY_USAGE_CACHE[resolved] = (moment, None)
+        return None
+
+
+def collect_cli_quota(*, now: float | None = None, enabled: bool = True) -> dict[str, dict[str, Any]]:
+    """Collect plan-usage quotas for installed external CLIs."""
+    if not enabled:
+        return {}
+    quota = probe_agy_usage(now=now)
+    return {"agy": quota} if quota is not None else {}
+
+
+__all__ = [
+    "clear_usage_cache",
+    "collect_cli_quota",
+    "collect_cli_workers",
+    "parse_agy_usage_output",
+    "parse_cli_command",
+    "parse_usage_from_output",
+    "probe_agy_usage",
+]

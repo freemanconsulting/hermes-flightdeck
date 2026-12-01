@@ -321,6 +321,9 @@ function agentLabel(row, labels) {
   if (!row) return 'unknown'
   // The row's own title/label from state.db wins; session.list is the fallback.
   const title = rowTitle(row) || sessionTitle(labels, row.session_id)
+  if (row.kind === 'cli') {
+    return title || String(row.model || row.session_id || 'cli')
+  }
   if (row.kind === 'cron') {
     const base = row.cron_job ? `cron: ${row.cron_job}` : 'cron run'
     return title ? `${base} · ${title}` : base
@@ -392,6 +395,10 @@ function shortenPhrase(text, dropLead) {
 
 function shortAgentLabel(row, labels) {
   if (!row) return 'unknown'
+  if (row.kind === 'cli') {
+    const raw = rowTitle(row) || String(row.model || row.session_id || 'cli')
+    return raw.length > SHORT_LABEL_MAX ? `${raw.slice(0, SHORT_LABEL_MAX - 1)}…` : raw
+  }
   const title = rowTitle(row) || sessionTitle(labels, row.session_id)
   if (row.kind === 'subagent') {
     const goal = row.goal || title
@@ -1181,8 +1188,13 @@ function PlanBar({ percent, tone }) {
 // weekday + time once it is more than a day out.
 const RESET_WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
 
-function fmtResetTime(resetAtSeconds) {
-  if (resetAtSeconds == null || !Number.isFinite(resetAtSeconds)) return null
+function fmtResetTime(resetAt) {
+  let resetAtSeconds = resetAt
+  if (typeof resetAt === 'string' && resetAt.trim()) {
+    const ms = Date.parse(resetAt)
+    resetAtSeconds = Number.isFinite(ms) ? ms / 1000 : null
+  }
+  if (resetAtSeconds == null || !Number.isFinite(resetAtSeconds) || resetAtSeconds <= 0) return null
   const date = new Date(resetAtSeconds * 1000)
   if (!Number.isFinite(date.getTime())) return null
   const clock = date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
@@ -3186,31 +3198,50 @@ function SwimLane({ snapshot, labels, windowSeconds, now }) {
       if (Array.isArray(row.children)) row.children.forEach(visitAgentRow)
     }
     agentRows.forEach(visitAgentRow)
+    // CLI worker rows live in `lanes` (kind === 'cli') rather than `snapshot.agents`.
+    const cliRowByKey = new Map()
+    for (const lane of lanes) {
+      if (!lane || lane.kind !== 'cli') continue
+      for (const req of lane.requests || []) {
+        if (!req) continue
+        const key = `${req.profile || ''}|${req.session_id || ''}`
+        if (!cliRowByKey.has(key)) cliRowByKey.set(key, req)
+      }
+    }
     // Same short label as the chips and the By agent rows, so the legend and
     // the tree never read differently. The profile prefix only appears when
-    // the chart mixes profiles. Two sessions can still share a title (e.g. two
-    // untitled 'default' sessions) — disambiguate with the id tail.
+    // the chart mixes non-CLI profiles. Two sessions can still share a title
+    // (e.g. two untitled 'default' sessions) — disambiguate with the id tail.
     const seen = new Map()
-    const profiles = new Set(entries.map(([key]) => key.split('|')[0]))
+    const profiles = new Set(entries.filter(([key]) => !cliRowByKey.has(key)).map(([key]) => key.split('|')[0]))
     return entries.map(([key, color]) => {
       const [profile, session] = key.split('|')
-      const agentRow = (session && rowBySession.get(session)) || null
-      const row = {
-        kind: (agentRow && agentRow.kind) || 'session',
-        profile: (agentRow && agentRow.profile) || profile,
-        session_id: session,
-        title: agentRow && agentRow.title,
-        label: agentRow && agentRow.label,
-        source: agentRow && agentRow.source,
-        // Subagent rows carry role + goal (agentLabel renders 'subagent · goal'
-        // from these); a lane whose session belongs to a nested child agent must
-        // read like the By agent row for that same agent.
-        role: agentRow && agentRow.role,
-        goal: agentRow && agentRow.goal
-      }
+      const cliRow = cliRowByKey.get(key) || null
+      const agentRow = cliRow ? null : ((session && rowBySession.get(session)) || null)
+      const row = cliRow
+        ? {
+            kind: 'cli',
+            profile: cliRow.profile || profile,
+            session_id: session,
+            title: cliRow.title,
+            model: cliRow.model
+          }
+        : {
+            kind: (agentRow && agentRow.kind) || 'session',
+            profile: (agentRow && agentRow.profile) || profile,
+            session_id: session,
+            title: agentRow && agentRow.title,
+            label: agentRow && agentRow.label,
+            source: agentRow && agentRow.source,
+            // Subagent rows carry role + goal (agentLabel renders 'subagent · goal'
+            // from these); a lane whose session belongs to a nested child agent must
+            // read like the By agent row for that same agent.
+            role: agentRow && agentRow.role,
+            goal: agentRow && agentRow.goal
+          }
       // shortAgentLabel prefers the row's own title; the date id is the last resort.
       const base = shortAgentLabel(row, labels || {}) || (session ? `session ${session.slice(0, 8)}` : profile)
-      const label = profiles.size > 1 ? `${profile} · ${base}` : base
+      const label = row.kind === 'cli' ? base : (profiles.size > 1 ? `${profile} · ${base}` : base)
       const n = (seen.get(label) || 0) + 1
       seen.set(label, n)
       return {
@@ -4284,7 +4315,7 @@ function CliWorkerCard({ worker, now }) {
   if (!worker) return null
   const isRunning = worker.status === 'running'
   const isError = worker.status === 'error'
-  const dotTone = isRunning ? 'ok' : isError ? 'bad' : 'muted'
+  const dotTone = isRunning ? 'good' : isError ? 'bad' : 'muted'
   const tool = worker.tool || 'cli'
   const modelText = worker.model ? modelDisplayName(worker.model) : 'default model'
   const modelTitle = worker.model || 'default model'
@@ -4419,6 +4450,8 @@ function ModelView({ snapshot, labels, now, windowSeconds, onHide, usageMap }) {
   )
   const models = Array.isArray(snapshot.models) ? snapshot.models : []
   const cliWorkers = Array.isArray(snapshot.cli_workers) ? snapshot.cli_workers : []
+  const cliQuota = snapshot && snapshot.cli_quota && typeof snapshot.cli_quota === 'object' ? snapshot.cli_quota : {}
+  const agyQuota = cliQuota.agy || null
   const unreachable = Array.isArray(snapshot.unreachable) ? snapshot.unreachable : []
   // "Hidden means hidden everywhere": the same hidden_servers filter the idle
   // group uses (entries match by name or normalized base_url) drops a dead
@@ -4482,7 +4515,7 @@ function ModelView({ snapshot, labels, now, windowSeconds, onHide, usageMap }) {
         ? "No local model servers found in any profile's providers. Declare one under Settings → Plugins → Flightdeck."
         : 'No local model server declared. Add one under Settings → Plugins → Flightdeck.'
 
-  if (!servers.length && !models.length && !cliWorkers.length) {
+  if (!servers.length && !models.length && !cliWorkers.length && !agyQuota) {
     // Name the reason the backend gave for the empty page, when it still
     // matches the board (agents/servers arrived since the snapshot → generic copy).
     const reason = EMPTY_REASON_TEXT[snapshot && snapshot.empty_reason]
@@ -4682,7 +4715,7 @@ function ModelView({ snapshot, labels, now, windowSeconds, onHide, usageMap }) {
             })
           })
         : null,
-      cliWorkers.length
+      cliWorkers.length || agyQuota
         ? jsx(Section, {
             label: 'External CLI workers',
             meta: (() => {
@@ -4694,7 +4727,20 @@ function ModelView({ snapshot, labels, now, windowSeconds, onHide, usageMap }) {
               parts.push('no live tok/s or TTFT (CLI owns the stream)')
               return parts.join(' · ')
             })(),
-            children: jsx(CliWorkersLane, { workers: cliWorkers, now })
+            children: jsxs('div', {
+              style: { display: 'flex', flexDirection: 'column', gap: '10px', minWidth: 0 },
+              children: [
+                agyQuota
+                  ? jsx('div', {
+                      'data-cli-quota-card': 'agy',
+                      className: 'rounded-lg border border-(--ui-stroke-secondary) bg-(--ui-bg-quinary)',
+                      style: { padding: '10px 12px', minWidth: 0 },
+                      children: jsx(PlanUsage, { quota: agyQuota, state: 'ok', tone: TONE_AMBER })
+                    })
+                  : null,
+                cliWorkers.length ? jsx(CliWorkersLane, { workers: cliWorkers, now }) : null
+              ]
+            })
           })
         : null,
       orphan.length

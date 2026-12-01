@@ -67,6 +67,9 @@ const Component = props => (props && props.children != null ? props.children : n
 const Badge = function Badge(props) {
   return { type: 'badge', props: { ...(props || {}) } }
 }
+const StatusDot = function StatusDot(props) {
+  return { type: 'status-dot', props: { ...(props || {}) } }
+}
 const EmptyState = function EmptyState(props) {
   const { title, description, ...rest } = props || {}
   return { type: 'empty-state', props: { ...rest, title, description, children: [title, ' ', description] } }
@@ -88,7 +91,7 @@ const factory = new Function(
 )
 const mod = factory(
   atom, Badge, Button, Component, EmptyState, Component, Component, Component,
-  Component, Component, cn, host, profileColor, useQuery, useValue,
+  Component, StatusDot, cn, host, profileColor, useQuery, useValue,
   'palette', 'routes', 'sidebar', 'statusbar',
   useEffect, useMemo, useRef, useState, jsx, jsxs, globalThis
 )
@@ -1795,6 +1798,10 @@ function partA() {
 
   const liveCard = cliCards.find(el => el.props['data-cli-worker-card'] === 'proc_agy_live')
   const liveText = liveCard ? textOf(liveCard) : ''
+  const liveDot = liveCard ? elements(liveCard).find(el => el.type === 'status-dot') : null
+  check('active CliWorkerCard StatusDot uses tone good (not ok)',
+    liveDot && liveDot.props.tone === 'good',
+    liveDot ? `tone=${liveDot.props.tone}` : 'StatusDot missing')
   check('active agy worker card shows model, workdir, live elapsed, and usage on exit',
     liveCard && liveText.includes('agy') && liveText.includes('gemini-2.5-pro')
       && liveText.includes('flightdeck') && liveText.includes('25s')
@@ -1843,6 +1850,79 @@ function partA() {
     cliDrawText.includes('cli') && cliDrawText.includes('agy') && cliDrawText.includes('codex')
       && !cliDrawText.some(t => String(t).includes('tok/s')),
     cliDrawText.filter(t => ['cli', 'agy', 'codex'].includes(t)).join(', '))
+
+  // SwimLane legend labels for CLI rows: display `agy · hermes-flightdeck`, not `session proc_...`
+  const cliLegendSnap = {
+    generated_at: NOW_S,
+    window: { seconds: 300, since: NOW_S - 300 },
+    servers: [],
+    models: [],
+    agents: [],
+    cli_workers: [
+      {
+        id: 'proc_40c12345',
+        tool: 'agy',
+        model: 'gemini-2.5-pro',
+        mode: 'accept-edits',
+        workdir: '/srv/work/hermes-flightdeck',
+        workdir_name: 'hermes-flightdeck',
+        status: 'running',
+        pid: 3698,
+        source: 'registry',
+        profile: 'default',
+        parent_session_id: null,
+        started_at: NOW_S - 20,
+        ended_at: null,
+        elapsed_seconds: 20,
+        exit_code: null,
+        num_turns: null,
+        usage: null
+      }
+    ]
+  }
+  const cliLegendNode = mod.SwimLane({ snapshot: cliLegendSnap, labels, now: NOW_MS, windowSeconds: 300 })
+  const cliLegendText = textOf(cliLegendNode)
+  check('SwimLane legend displays agy · hermes-flightdeck for CLI rows (not session proc_...)',
+    cliLegendText.includes('agy · hermes-flightdeck')
+      && !cliLegendText.includes('session proc_40c')
+      && !cliLegendText.includes('default · agy · hermes-flightdeck'),
+    cliLegendText.slice(-120))
+
+  // agy PlanUsage inside External CLI workers section
+  const agyQuotaSnap = JSON.parse(JSON.stringify(cliFixture))
+  agyQuotaSnap.cli_quota = {
+    agy: {
+      plan: 'Antigravity',
+      source: 'agy /usage',
+      fetched_at: NOW_S - 5,
+      windows: [
+        { label: 'Gemini · 5h', used_percent: 11.4, reset_at: '2026-12-01T21:50:11Z' },
+        { label: 'Gemini · weekly', used_percent: 2.8, reset_at: '2026-12-08T16:50:11Z' },
+        { label: 'Claude & GPT · 5h', used_percent: 0.0, reset_at: null }
+      ]
+    }
+  }
+  const agyQuotaView = mod.ModelView({ snapshot: agyQuotaSnap, labels, now: NOW_MS, windowSeconds: 300, onHide: null })
+  const agyQuotaCard = elements(agyQuotaView).find(el => el.props['data-cli-quota-card'] === 'agy')
+  const agyPlanEl = agyQuotaCard ? elements(agyQuotaCard).find(el => el.props['data-plan-usage'] != null) : null
+  const agyQuotaText = agyQuotaCard ? textOf(agyQuotaCard) : ''
+  check('ModelView renders PlanUsage inside External CLI workers when snapshot.cli_quota.agy is present',
+    agyQuotaCard && agyPlanEl && agyQuotaText.includes('Gemini · 5h')
+      && agyQuotaText.includes('11% used') && agyQuotaText.includes('Antigravity'),
+    agyQuotaText.slice(0, 120))
+
+  const agyQuotaOnlySnap = {
+    generated_at: NOW_S, window: { seconds: 300, since: NOW_S - 300 },
+    servers: [], models: [], agents: [], unreachable: [], idle: [], hidden_servers: [],
+    cli_workers: [],
+    cli_quota: agyQuotaSnap.cli_quota
+  }
+  const agyQuotaOnlyView = mod.ModelView({ snapshot: agyQuotaOnlySnap, labels, now: NOW_MS, windowSeconds: 300, onHide: null })
+  check('ModelView renders External CLI workers without EmptyState when only cli_quota.agy is present',
+    !elements(agyQuotaOnlyView).some(el => el.type === 'empty-state')
+      && textOf(agyQuotaOnlyView).includes('External CLI workers')
+      && elements(agyQuotaOnlyView).some(el => el.props['data-plan-usage'] != null),
+    'renders quota without EmptyState')
 }
 
 const failed = results.filter(item => !item.ok)

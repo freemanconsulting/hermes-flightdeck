@@ -169,6 +169,7 @@ def fleet_status(window: str = "5m", include_cloud: bool = True, **_: Any) -> st
         "lanes": lanes,
         "cloud": _cloud_lanes(models) if include_cloud else [],
         "cli_workers": snapshot.get("cli_workers") or [],
+        "cli_quota": snapshot.get("cli_quota") or {},
         "pick": _pick(lanes),
         "routing": _api().routing_block(snapshot),
     }

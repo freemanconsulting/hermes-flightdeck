@@ -1072,7 +1072,8 @@ def build_snapshot(window_seconds: int = 300, *, servers: Any = None,
                    routing: dict | None = None,
                    session_info: dict | None = None,
                    quota_cache: dict[str, dict | None] | None = None,
-                   cli_workers: list[dict] | None = None) -> dict:
+                   cli_workers: list[dict] | None = None,
+                   cli_quota: dict[str, dict] | None = None) -> dict:
     """The §9.1 snapshot.  ``servers`` is already-polled samples (dict or list);
     None means poll the declared servers synchronously; [] means no server cards.
     ``servers_source`` overrides the derived source — /servers passes
@@ -1191,6 +1192,19 @@ def build_snapshot(window_seconds: int = 300, *, servers: Any = None,
     else:
         worker_list = list(cli_workers)
 
+    if cli_quota is None:
+        cli_quota_dict: dict[str, dict] = {}
+        try:
+            quota_settings = _settings(conn)
+            show_quota = bool(quota_settings.get("show_quota", True))
+            workers_mod = _load_sibling("workers")
+            if workers_mod is not None and hasattr(workers_mod, "collect_cli_quota"):
+                cli_quota_dict = dict(workers_mod.collect_cli_quota(now=now, enabled=show_quota))
+        except Exception:
+            cli_quota_dict = {}
+    else:
+        cli_quota_dict = dict(cli_quota)
+
     totals = {
         "in_flight": len(in_flight),
         "requests_1m": sum(1 for row in rows if (_num(row.get("started_at")) or 0) >= now - 60),
@@ -1216,6 +1230,7 @@ def build_snapshot(window_seconds: int = 300, *, servers: Any = None,
         "decisions": decisions,
         "routing": routing_value,
         "cli_workers": worker_list,
+        "cli_quota": cli_quota_dict,
     }
 
 
@@ -1239,7 +1254,7 @@ def build_models(window_seconds: int = 300, *, servers: Any = None,
                  conn: sqlite3.Connection | None = None, now: float | None = None,
                  servers_source: str | None = None) -> dict:
     snapshot = build_snapshot(window_seconds, servers=servers, conn=conn, now=now,
-                              servers_source=servers_source)
+                              servers_source=servers_source, cli_quota={})
     return {"models": snapshot["models"], "servers": snapshot["servers"]}
 
 
@@ -1255,7 +1270,7 @@ def build_servers(*, servers: Any = None, conn: sqlite3.Connection | None = None
     # No window selector of its own: the card lane rows use the same default
     # the page's 5m view uses.
     snapshot = build_snapshot(300, servers=servers, conn=conn, now=now,
-                              servers_source=servers_source or "discovered")
+                              servers_source=servers_source or "discovered", cli_quota={})
     return {"servers": snapshot["servers"], "unreachable": snapshot["unreachable"]}
 
 

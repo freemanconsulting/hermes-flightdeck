@@ -543,6 +543,16 @@ def test_build_snapshot_and_fleet_status_surface_cli_workers(tmp_path, monkeypat
             },
         },
     ]
+    sample_quota = {
+        "agy": {
+            "plan": "Antigravity",
+            "source": "agy /usage",
+            "fetched_at": make_example.NOW,
+            "windows": [
+                {"label": "Gemini · 5h", "used_percent": 11.4, "reset_at": "2026-12-01T21:50:11Z"},
+            ],
+        }
+    }
     try:
         snapshot = api.build_snapshot(
             300,
@@ -550,15 +560,147 @@ def test_build_snapshot_and_fleet_status_surface_cli_workers(tmp_path, monkeypat
             conn=db,
             now=make_example.NOW,
             cli_workers=sample_workers,
+            cli_quota=sample_quota,
         )
     finally:
         db.close()
 
     assert snapshot["cli_workers"] == sample_workers
+    assert snapshot["cli_quota"] == sample_quota
     assert snapshot["totals"]["cli_workers_running"] == 1
 
     monkeypatch.setattr(fd_tools, "_demo_mode", lambda: False)
     monkeypatch.setattr(fd_tools._api(), "build_snapshot", lambda **kwargs: snapshot)
     payload = json.loads(fd_tools.fleet_status(window="5m"))
     assert payload["cli_workers"] == sample_workers
+    assert payload["cli_quota"] == sample_quota
     assert "lanes" in payload and "cloud" in payload and "routing" in payload
+
+
+# ---------------------------------------------------------------------------
+# agy /usage parsing & TTL-cached probe
+# ---------------------------------------------------------------------------
+
+
+def test_parse_agy_usage_output_noisy_prefix_ordering_and_epoch_zero():
+    raw = (
+        "jetski: warning: telemetry disabled\n"
+        "loading usage...\n"
+        + json.dumps({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.9716,
+                                    "reset_time": "2026-12-08T16:50:11Z",
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.8865,
+                                    "reset_time": "2026-12-01T21:50:11Z",
+                                },
+                            ],
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {
+                                    "id": "3p-weekly",
+                                    "window": "weekly",
+                                    "remaining_fraction": 1,
+                                    "reset_time": "1970-01-01T00:00:00Z",
+                                },
+                                {
+                                    "id": "3p-5h",
+                                    "window": "5h",
+                                    "remaining_fraction": 1,
+                                    "reset_time": "1970-01-01T00:00:00Z",
+                                },
+                            ],
+                        },
+                    ]
+                },
+            },
+        })
+    )
+    parsed = workers.parse_agy_usage_output(raw, fetched_at=1_800_000_000.0)
+    assert parsed == {
+        "plan": "Antigravity",
+        "source": "agy /usage",
+        "fetched_at": 1_800_000_000.0,
+        "windows": [
+            {"label": "Gemini · 5h", "used_percent": 11.4, "reset_at": "2026-12-01T21:50:11Z"},
+            {"label": "Gemini · weekly", "used_percent": 2.8, "reset_at": "2026-12-08T16:50:11Z"},
+            {"label": "Claude & GPT · 5h", "used_percent": 0.0, "reset_at": None},
+            {"label": "Claude & GPT · weekly", "used_percent": 0.0, "reset_at": None},
+        ],
+    }
+
+
+def test_probe_agy_usage_ttl_cache_and_error_fallback(monkeypatch):
+    workers.clear_usage_cache()
+    calls: list[list[str]] = []
+
+    class FakeProc:
+        def __init__(self, returncode: int, stdout: str):
+            self.returncode = returncode
+            self.stdout = stdout
+            self.stderr = ""
+
+    payload = json.dumps({
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {
+                                "id": "gemini-5h",
+                                "window": "5h",
+                                "remaining_fraction": 0.8865,
+                                "reset_time": "2026-12-01T21:50:11Z",
+                            },
+                        ],
+                    }
+                ]
+            },
+        },
+    })
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        if len(calls) == 1:
+            return FakeProc(0, payload)
+        raise TimeoutError("simulated timeout")
+
+    monkeypatch.setattr(workers.subprocess, "run", fake_run)
+
+    t0 = 1_800_000_000.0
+    first = workers.probe_agy_usage(ttl_seconds=60.0, now=t0, agy_bin="/fake/bin/agy")
+    assert first is not None
+    assert first["windows"][0]["used_percent"] == 11.4
+    assert len(calls) == 1
+
+    # Second call within TTL must hit cache without re-invoking subprocess
+    second = workers.probe_agy_usage(ttl_seconds=60.0, now=t0 + 25.0, agy_bin="/fake/bin/agy")
+    assert second == first
+    assert len(calls) == 1
+
+    # After TTL expires, probe fails -> keeps and returns last cached good value
+    third = workers.probe_agy_usage(ttl_seconds=60.0, now=t0 + 65.0, agy_bin="/fake/bin/agy")
+    assert third == first
+    assert len(calls) == 2
+
+    # collect_cli_quota respects enabled=False
+    assert workers.collect_cli_quota(now=t0, enabled=False) == {}
+    workers.clear_usage_cache()
