@@ -186,12 +186,14 @@ def _demo_from_json(window_seconds: int, now: float, anchor: float | None = None
         if isinstance(entry, dict) and entry.get("lane") == "cloud" and entry.get("quota") is None:
             entry["quota"] = _DEMO_QUOTA
     # Canonical §9.1 key order, so the fallback passes the same shape pin.
+    totals = dict(shifted.get("totals", {}))
+    totals.setdefault("cli_workers_running", 0)
     return {
         "generated_at": now,
         "demo": True,
         "empty_reason": None,
         "window": shifted["window"],
-        "totals": shifted.get("totals", {}),
+        "totals": totals,
         "servers_source": shifted.get("servers_source", "declared"),
         "servers": shifted.get("servers", []),
         "unreachable": shifted.get("unreachable", []),
@@ -201,6 +203,7 @@ def _demo_from_json(window_seconds: int, now: float, anchor: float | None = None
         "agents": shifted.get("agents", []),
         "decisions": shifted.get("decisions", []),
         "routing": shifted.get("routing", dict(_DEMO_ROUTING)),
+        "cli_workers": shifted.get("cli_workers", []),
     }
 
 
@@ -237,6 +240,7 @@ def build_demo_snapshot(window_seconds: int = 300, *, now: float | None = None,
                 # real account state is consulted (the demo must not depend on
                 # this machine's account).
                 quota_cache={"anthropic": _demo_quota(moment)},
+                cli_workers=[],
             )
         finally:
             conn.close()

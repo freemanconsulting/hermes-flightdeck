@@ -1071,7 +1071,8 @@ def build_snapshot(window_seconds: int = 300, *, servers: Any = None,
                    retention_hours: int | None = None,
                    routing: dict | None = None,
                    session_info: dict | None = None,
-                   quota_cache: dict[str, dict | None] | None = None) -> dict:
+                   quota_cache: dict[str, dict | None] | None = None,
+                   cli_workers: list[dict] | None = None) -> dict:
     """The §9.1 snapshot.  ``servers`` is already-polled samples (dict or list);
     None means poll the declared servers synchronously; [] means no server cards.
     ``servers_source`` overrides the derived source — /servers passes
@@ -1179,12 +1180,24 @@ def build_snapshot(window_seconds: int = 300, *, servers: Any = None,
     routing_value = _routing(_settings(conn)) if routing is None else dict(routing)
     empty_reason = _empty_reason(rows, in_flight, samples, server_cards)
 
+    if cli_workers is None:
+        worker_list: list[dict] = []
+        try:
+            workers_mod = _load_sibling("workers")
+            if workers_mod is not None and hasattr(workers_mod, "collect_cli_workers"):
+                worker_list = list(workers_mod.collect_cli_workers(window_seconds=window_seconds, now=now))
+        except Exception:
+            worker_list = []
+    else:
+        worker_list = list(cli_workers)
+
     totals = {
         "in_flight": len(in_flight),
         "requests_1m": sum(1 for row in rows if (_num(row.get("started_at")) or 0) >= now - 60),
         "requests_5m": sum(1 for row in rows if (_num(row.get("started_at")) or 0) >= now - 300),
         "errors_5m": sum(1 for row in rows if row.get("status") == "error"
                          and (_num(row.get("started_at")) or 0) >= now - 300),
+        "cli_workers_running": sum(1 for w in worker_list if isinstance(w, dict) and w.get("status") == "running"),
     }
 
     return {
@@ -1202,6 +1215,7 @@ def build_snapshot(window_seconds: int = 300, *, servers: Any = None,
         "agents": agent_nodes,
         "decisions": decisions,
         "routing": routing_value,
+        "cli_workers": worker_list,
     }
 
 

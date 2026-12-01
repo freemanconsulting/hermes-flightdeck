@@ -84,7 +84,7 @@ const factory = new Function(
   'Skeleton', 'StatusDot', 'cn', 'host', 'profileColor', 'useQuery', 'useValue',
   'PALETTE_AREA', 'ROUTES_AREA', 'SIDEBAR_NAV_AREA', 'STATUSBAR_AREAS',
   'useEffect', 'useMemo', 'useRef', 'useState', 'jsx', 'jsxs',
-  `${body}\nreturn { plugin, FlightdeckPage, ModelView, AgentView, SwimLane, ServerCard, CloudCard, PlanUsage, drawSwimLane, swimLanes, Section, unreachableReason, useProviderUsage, providerUsageToQuota, mergeProviderUsage, planFingerprint, requestTooltip, modelDisplayName, stackBars, isLiveRequest, requestEnd }`
+  `${body}\nreturn { plugin, FlightdeckPage, ModelView, AgentView, SwimLane, ServerCard, CloudCard, CliWorkerCard, CliWorkersLane, PlanUsage, drawSwimLane, swimLanes, Section, unreachableReason, useProviderUsage, providerUsageToQuota, mergeProviderUsage, planFingerprint, requestTooltip, modelDisplayName, stackBars, isLiveRequest, requestEnd }`
 )
 const mod = factory(
   atom, Badge, Button, Component, EmptyState, Component, Component, Component,
@@ -1730,6 +1730,119 @@ function partA() {
     cloudGrid && cloudGrid.props.style.display === 'grid'
       && cloudGrid.props.style.gridTemplateColumns === 'repeat(auto-fill, minmax(min(360px, 100%), 1fr))',
     cloudGrid ? cloudGrid.props.style.gridTemplateColumns : 'grid missing')
+}
+
+// 13. External CLI workers lane (ModelView + SwimLane)
+{
+  const NOW_S = fixture.generated_at
+  const NOW_MS = NOW_S * 1000
+  const cliFixture = JSON.parse(JSON.stringify(fixture))
+  cliFixture.cli_workers = [
+    {
+      id: 'proc_agy_live',
+      tool: 'agy',
+      model: 'gemini-2.5-pro',
+      mode: 'accept-edits',
+      workdir: '/srv/work/flightdeck',
+      workdir_name: 'flightdeck',
+      status: 'running',
+      pid: 4242,
+      source: 'registry',
+      profile: 'default',
+      parent_session_id: null,
+      started_at: NOW_S - 25,
+      ended_at: null,
+      elapsed_seconds: 25,
+      exit_code: null,
+      num_turns: null,
+      usage: null
+    },
+    {
+      id: 'proc_codex_done',
+      tool: 'codex',
+      model: 'o3',
+      mode: 'full-auto',
+      workdir: '/srv/work/worker-repo',
+      workdir_name: 'worker-repo',
+      status: 'completed',
+      pid: null,
+      source: 'registry',
+      profile: 'default',
+      parent_session_id: null,
+      started_at: NOW_S - 90,
+      ended_at: NOW_S - 30,
+      elapsed_seconds: 60,
+      exit_code: 0,
+      num_turns: 3,
+      usage: {
+        input_tokens: 61300,
+        output_tokens: 792,
+        thinking_tokens: 400,
+        cache_read_tokens: 40000,
+        total_tokens: 62092
+      }
+    }
+  ]
+
+  const viewWithCli = mod.ModelView({ snapshot: cliFixture, labels, now: NOW_MS, windowSeconds: 300, onHide: null })
+  const viewWithCliText = textOf(viewWithCli)
+  const cliCards = elements(viewWithCli).filter(el => el.props['data-cli-worker-card'] != null)
+  check('ModelView renders External CLI workers section when cli_workers is non-empty',
+    viewWithCliText.includes('External CLI workers')
+      && viewWithCliText.includes('no live tok/s or TTFT (CLI owns the stream)')
+      && cliCards.length === 2,
+    `${cliCards.length} cards`)
+
+  const liveCard = cliCards.find(el => el.props['data-cli-worker-card'] === 'proc_agy_live')
+  const liveText = liveCard ? textOf(liveCard) : ''
+  check('active agy worker card shows model, workdir, live elapsed, and usage on exit',
+    liveCard && liveText.includes('agy') && liveText.includes('gemini-2.5-pro')
+      && liveText.includes('flightdeck') && liveText.includes('25s')
+      && liveText.includes('running · usage on exit'),
+    liveText.slice(0, 120))
+
+  const doneCard = cliCards.find(el => el.props['data-cli-worker-card'] === 'proc_codex_done')
+  const doneText = doneCard ? textOf(doneCard) : ''
+  check('completed codex worker card shows final token usage (total/in/out) and exit 0',
+    doneCard && doneText.includes('codex') && doneText.includes('o3')
+      && doneText.includes('worker-repo') && doneText.includes('exit 0')
+      && doneText.includes('62k tok') && doneText.includes('61k in') && doneText.includes('792 out'),
+    doneText.slice(0, 120))
+
+  const viewWithoutCli = mod.ModelView({ snapshot: fixture, labels, now: NOW_MS, windowSeconds: 300, onHide: null })
+  check('ModelView omits External CLI workers section when cli_workers is empty/absent',
+    !textOf(viewWithoutCli).includes('External CLI workers')
+      && elements(viewWithoutCli).filter(el => el.props['data-cli-worker-card'] != null).length === 0,
+    'omitted when empty')
+
+  const cliOnlySnap = {
+    generated_at: NOW_S, window: { seconds: 300, since: NOW_S - 300 },
+    servers: [], models: [], agents: [], unreachable: [], idle: [], hidden_servers: [],
+    cli_workers: cliFixture.cli_workers
+  }
+  const cliOnlyView = mod.ModelView({ snapshot: cliOnlySnap, labels, now: NOW_MS, windowSeconds: 300, onHide: null })
+  check('ModelView does not show EmptyState when only cli_workers is non-empty',
+    !elements(cliOnlyView).some(el => el.type === 'empty-state')
+      && textOf(cliOnlyView).includes('External CLI workers'),
+    'renders CLI workers without EmptyState')
+
+  const baseSwim = mod.swimLanes(fixture, 300, NOW_MS)
+  const cliSwim = mod.swimLanes(cliFixture, 300, NOW_MS)
+  const cliSwimLanes = cliSwim.lanes.filter(l => l.kind === 'cli')
+  check('SwimLane appends cli lanes when cli_workers is present and keeps existing lanes unchanged when absent',
+    baseSwim.lanes.every(l => l.kind !== 'cli')
+      && cliSwimLanes.length === 2
+      && cliSwimLanes.map(l => l.label).join(',') === 'agy,codex'
+      && cliSwim.lanes.length === baseSwim.lanes.length + 2,
+    `${baseSwim.lanes.length} -> ${cliSwim.lanes.length} lanes (${cliSwimLanes.map(l => l.label).join(', ')})`)
+
+  const cliDrawText = []
+  const cliCtx = { ...fakeCtx, fillText(t) { cliDrawText.push(t) } }
+  mod.drawSwimLane(cliCtx, 900, 320, cliSwim.lanes, cliSwim.win, cliCtx, labels)
+  check('SwimLane draw labels cli lanes without tok/s text',
+    cliDrawText.includes('cli') && cliDrawText.includes('agy') && cliDrawText.includes('codex')
+      && !cliDrawText.some(t => String(t).includes('tok/s')),
+    cliDrawText.filter(t => ['cli', 'agy', 'codex'].includes(t)).join(', '))
 }
 
 const failed = results.filter(item => !item.ok)

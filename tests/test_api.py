@@ -67,15 +67,17 @@ def model(snapshot_payload, key):
 
 
 def test_snapshot_shape_is_pinned(conn):
-    payload = snapshot(conn)
+    payload = snapshot(conn, cli_workers=[])
     assert list(payload) == ["generated_at", "demo", "empty_reason", "window", "totals",
                              "servers_source", "servers", "unreachable", "idle", "hidden_servers",
-                             "models", "agents", "decisions", "routing"]
+                             "models", "agents", "decisions", "routing", "cli_workers"]
     assert payload["demo"] is False and payload["empty_reason"] is None
     assert payload["servers_source"] == "declared"
     assert payload["window"] == {"seconds": 300, "since": NOW - 300}
-    assert list(payload["totals"]) == ["in_flight", "requests_1m", "requests_5m", "errors_5m"]
-    assert payload["totals"] == {"in_flight": 6, "requests_1m": 6, "requests_5m": 11, "errors_5m": 1}
+    assert list(payload["totals"]) == ["in_flight", "requests_1m", "requests_5m", "errors_5m",
+                                       "cli_workers_running"]
+    assert payload["totals"] == {"in_flight": 6, "requests_1m": 6, "requests_5m": 11, "errors_5m": 1,
+                                 "cli_workers_running": 0}
 
     ds4 = card(payload, "ds4")
     assert list(ds4) == [
@@ -792,7 +794,7 @@ def test_plugin_api_handlers_answer_from_the_store(conn, monkeypatch):
     payload = asyncio.run(module.snapshot("5m"))
     assert list(payload) == ["generated_at", "demo", "empty_reason", "window", "totals",
                              "servers_source", "servers", "unreachable", "idle", "hidden_servers",
-                             "models", "agents", "decisions", "routing"]
+                             "models", "agents", "decisions", "routing", "cli_workers"]
     assert payload["demo"] is False and payload["empty_reason"] is None
     assert payload["totals"]["in_flight"] == 6
 

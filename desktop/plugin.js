@@ -2649,6 +2649,53 @@ function swimLanes(snapshot, windowSeconds, now) {
       total
     })
   }
+  const cliWorkers = Array.isArray(snapshot && snapshot.cli_workers) ? snapshot.cli_workers : []
+  if (cliWorkers.length) {
+    const byTool = new Map()
+    for (const worker of cliWorkers) {
+      if (!worker || !worker.tool || worker.started_at == null) continue
+      const tool = String(worker.tool)
+      const list = byTool.get(tool)
+      if (list) list.push(worker)
+      else byTool.set(tool, [worker])
+    }
+    for (const tool of [...byTool.keys()].sort()) {
+      const toolWorkers = byTool.get(tool) || []
+      const rows = requestRows(toolWorkers.map(worker => ({
+        id: worker.id,
+        profile: worker.profile || 'cli',
+        session_id: worker.id,
+        kind: 'cli',
+        model: worker.model || tool,
+        started_at: worker.started_at,
+        first_chunk_at: null,
+        ended_at: worker.status === 'running' ? null : worker.ended_at,
+        updated_at: worker.ended_at || worker.started_at,
+        status: worker.status === 'running' ? 'in-flight' : (worker.status === 'error' ? 'error' : 'done'),
+        prompt_tokens: worker.usage ? worker.usage.input_tokens : null,
+        cached_tokens: worker.usage ? worker.usage.cache_read_tokens : null,
+        completion_tokens: worker.usage ? worker.usage.output_tokens : null,
+        title: worker.workdir_name ? `${tool} · ${worker.workdir_name}` : tool
+      })))
+      if (!rows.length) continue
+      const bars = stackBars(rows, win)
+      const activeCount = rows.filter(row => row.status === 'in-flight').length
+      lanes.push({
+        kind: 'cli',
+        id: `cli:${tool}`,
+        label: tool,
+        detail: activeCount > 0
+          ? `${fmtInt(activeCount)} active · ${fmtInt(rows.length)} total`
+          : `${fmtInt(rows.length)} ${rows.length === 1 ? 'run' : 'runs'}`,
+        requests: rows,
+        bars,
+        reqCount: rows.length,
+        streamedCount: 0,
+        concurrency: Math.max(0, ...bars.map(bar => bar.slot + 1)),
+        slots: null
+      })
+    }
+  }
   return { win, lanes }
 }
 
@@ -2967,7 +3014,7 @@ function drawSwimLane(ctx2, width, height, lanes, win, canvas, labels, rowBySess
           if (named.has(key)) continue
           if (!live && hit.w < 48) break
           const row = (rowBySession && rowBySession.get(hit.request.session_id)) ||
-            { kind: hit.request.kind, profile: hit.request.profile, session_id: hit.request.session_id }
+            { kind: hit.request.kind, profile: hit.request.profile, session_id: hit.request.session_id, title: hit.request.title }
           const room = live ? Math.min(210, Math.max(80, plotW * 0.4)) : hit.w - 6
           const chipText = truncateText(ctx2, shortAgentLabel(row, labels || {}), room - CHIP_CHROME_W)
           // A stub like 'Depl…' names nothing: a cut label needs a few real
@@ -3024,9 +3071,9 @@ function drawSwimLane(ctx2, width, height, lanes, win, canvas, labels, rowBySess
       )
     }
 
-    // Lane label in the gutter: local/cloud first, then the lane's own name.
-    // Kind dot + kind word in the semantic tone: local green, cloud blue.
-    ctx2.fillStyle = lane.kind === 'local' ? localTone : TONE_CLOUD
+    // Lane label in the gutter: local/cloud/cli first, then the lane's own name.
+    // Kind dot + kind word in the semantic tone: local green, cli amber, cloud blue.
+    ctx2.fillStyle = lane.kind === 'local' ? localTone : lane.kind === 'cli' ? TONE_AMBER : TONE_CLOUD
     ctx2.fillRect(8, y + 7, 6, 6)
     ctx2.font = '600 10px sans-serif'
     ctx2.fillText(truncateText(ctx2, lane.kind, gutter - 28), 19, y + 10)
@@ -4233,6 +4280,137 @@ const EMPTY_REASON_TEXT = {
   no_traffic: 'No model traffic yet. Rows appear the moment an agent talks to a model.'
 }
 
+function CliWorkerCard({ worker, now }) {
+  if (!worker) return null
+  const isRunning = worker.status === 'running'
+  const isError = worker.status === 'error'
+  const dotTone = isRunning ? 'ok' : isError ? 'bad' : 'muted'
+  const tool = worker.tool || 'cli'
+  const modelText = worker.model ? modelDisplayName(worker.model) : 'default model'
+  const modelTitle = worker.model || 'default model'
+  const elapsedText = isRunning
+    ? (worker.started_at != null
+        ? fmtElapsed(Math.max(0, now / 1000 - worker.started_at))
+        : (worker.elapsed_seconds != null ? fmtElapsed(worker.elapsed_seconds) : '—'))
+    : (worker.elapsed_seconds != null ? fmtDuration(worker.elapsed_seconds) : '—')
+
+  const usage = worker.usage && typeof worker.usage === 'object' ? worker.usage : null
+  let usageText = isRunning ? 'running · usage on exit' : 'no JSON usage'
+  let usageTitle = isRunning
+    ? 'CLI owns the HTTP stream; final token usage is read from JSON output on exit.'
+    : 'No JSON token usage was emitted on exit.'
+  if (usage) {
+    const parts = []
+    if (usage.total_tokens != null) parts.push(`${fmtTokens(usage.total_tokens)} tok`)
+    if (usage.input_tokens != null) parts.push(`${fmtTokens(usage.input_tokens)} in`)
+    if (usage.output_tokens != null) parts.push(`${fmtTokens(usage.output_tokens)} out`)
+    if (parts.length) usageText = parts.join(' · ')
+    const tipParts = []
+    if (usage.input_tokens != null) tipParts.push(`input: ${fmtInt(usage.input_tokens)}`)
+    if (usage.output_tokens != null) tipParts.push(`output: ${fmtInt(usage.output_tokens)}`)
+    if (usage.cache_read_tokens != null) tipParts.push(`cached: ${fmtInt(usage.cache_read_tokens)}`)
+    if (usage.thinking_tokens != null) tipParts.push(`thinking: ${fmtInt(usage.thinking_tokens)}`)
+    if (worker.num_turns != null) tipParts.push(`turns: ${fmtInt(worker.num_turns)}`)
+    if (tipParts.length) usageTitle = tipParts.join(' · ')
+  }
+
+  return jsxs('article', {
+    'data-cli-worker-card': worker.id || tool,
+    'data-cli-status': worker.status || 'unknown',
+    className: 'rounded-lg border border-(--ui-stroke-secondary) bg-(--ui-bg-quinary)',
+    style: { display: 'flex', flexDirection: 'column', gap: '8px', minWidth: 0, padding: '10px 12px' },
+    children: [
+      jsxs('div', {
+        style: { display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 },
+        children: [
+          jsx(StatusDot, {
+            tone: dotTone,
+            className: cn('size-2 shrink-0', isRunning && 'animate-pulse')
+          }),
+          jsx(Badge, {
+            variant: 'outline',
+            size: 'xs',
+            'data-cli-tool': tool,
+            children: tool
+          }),
+          worker.mode
+            ? jsx(Badge, {
+                variant: 'muted',
+                size: 'xs',
+                'data-cli-mode': worker.mode,
+                children: worker.mode
+              })
+            : null,
+          jsx('span', {
+            'data-cli-model': modelText,
+            title: modelTitle,
+            style: {
+              minWidth: 0, flex: '1 1 auto', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+              fontSize: '0.8125rem', fontWeight: 600, letterSpacing: '-0.01em', color: 'var(--ui-text-primary)'
+            },
+            children: modelText
+          }),
+          !isRunning && worker.exit_code != null
+            ? jsx(Badge, {
+                variant: isError ? 'destructive' : 'outline',
+                size: 'xs',
+                'data-cli-exit': worker.exit_code,
+                children: `exit ${worker.exit_code}`
+              })
+            : null
+        ]
+      }),
+      jsxs('div', {
+        style: {
+          display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', minWidth: 0,
+          fontSize: '0.6875rem', color: 'var(--ui-text-secondary)'
+        },
+        children: [
+          jsx('span', {
+            'data-cli-workdir': worker.workdir_name || '',
+            title: worker.workdir || undefined,
+            className: 'min-w-0 truncate font-mono',
+            style: { minWidth: 0, flex: '1 1 auto', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+            children: worker.workdir_name || '—'
+          }),
+          jsx('span', {
+            'data-cli-elapsed': elapsedText,
+            style: {
+              flex: '0 0 auto', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums',
+              fontWeight: 600, color: isRunning ? TONE_LOCAL : isError ? TONE_QUEUED : 'var(--ui-text-primary)'
+            },
+            children: elapsedText
+          })
+        ]
+      }),
+      jsx('div', {
+        'data-cli-usage': usageText,
+        title: usageTitle,
+        style: {
+          fontSize: '0.6875rem', fontVariantNumeric: 'tabular-nums',
+          color: usage ? 'var(--ui-text-primary)' : 'var(--ui-text-secondary)',
+          borderTop: '1px solid var(--ui-stroke-secondary)',
+          paddingTop: '6px'
+        },
+        children: usageText
+      })
+    ]
+  })
+}
+
+function CliWorkersLane({ workers, now }) {
+  const list = Array.isArray(workers) ? workers : []
+  if (!list.length) return null
+  return jsx('div', {
+    'data-cli-workers-grid': list.length,
+    style: {
+      display: 'grid', gap: '8px', minWidth: 0,
+      gridTemplateColumns: 'repeat(auto-fill, minmax(min(360px, 100%), 1fr))'
+    },
+    children: list.map(worker => jsx(CliWorkerCard, { worker, now }, worker.id || `${worker.tool}-${worker.pid}`))
+  })
+}
+
 function ModelView({ snapshot, labels, now, windowSeconds, onHide, usageMap }) {
   // A declared cloud endpoint is a lane, not a local server: it has no gauge
   // and belongs in the cloud cards, never in the local capacity section.
@@ -4240,6 +4418,7 @@ function ModelView({ snapshot, labels, now, windowSeconds, onHide, usageMap }) {
     server => server && server.kind !== 'cloud'
   )
   const models = Array.isArray(snapshot.models) ? snapshot.models : []
+  const cliWorkers = Array.isArray(snapshot.cli_workers) ? snapshot.cli_workers : []
   const unreachable = Array.isArray(snapshot.unreachable) ? snapshot.unreachable : []
   // "Hidden means hidden everywhere": the same hidden_servers filter the idle
   // group uses (entries match by name or normalized base_url) drops a dead
@@ -4303,7 +4482,7 @@ function ModelView({ snapshot, labels, now, windowSeconds, onHide, usageMap }) {
         ? "No local model servers found in any profile's providers. Declare one under Settings → Plugins → Flightdeck."
         : 'No local model server declared. Add one under Settings → Plugins → Flightdeck.'
 
-  if (!servers.length && !models.length) {
+  if (!servers.length && !models.length && !cliWorkers.length) {
     // Name the reason the backend gave for the empty page, when it still
     // matches the board (agents/servers arrived since the snapshot → generic copy).
     const reason = EMPTY_REASON_TEXT[snapshot && snapshot.empty_reason]
@@ -4323,7 +4502,7 @@ function ModelView({ snapshot, labels, now, windowSeconds, onHide, usageMap }) {
   return jsxs('div', {
     className: 'flex flex-col gap-4',
     children: [
-      servers.length || cloud.length
+      servers.length || cloud.length || cliWorkers.length
         ? jsx(Section, {
             label: 'Swim lane',
             meta: `last ${fmtDuration(windowSeconds)} · local lanes first, then cloud`,
@@ -4501,6 +4680,21 @@ function ModelView({ snapshot, labels, now, windowSeconds, onHide, usageMap }) {
                 sharedWith: sharedPlanByKey.get(card.model.key) || null
               }, card.model.key))
             })
+          })
+        : null,
+      cliWorkers.length
+        ? jsx(Section, {
+            label: 'External CLI workers',
+            meta: (() => {
+              const active = cliWorkers.filter(w => w && w.status === 'running').length
+              const recent = cliWorkers.length - active
+              const parts = []
+              if (active) parts.push(`${active} active`)
+              if (recent) parts.push(`${recent} recent`)
+              parts.push('no live tok/s or TTFT (CLI owns the stream)')
+              return parts.join(' · ')
+            })(),
+            children: jsx(CliWorkersLane, { workers: cliWorkers, now })
           })
         : null,
       orphan.length
